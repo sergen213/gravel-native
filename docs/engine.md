@@ -150,6 +150,8 @@ The sand before the Blue Paradise start arch looks smoother than in the stock ga
 
 ## Checks
 
+- **Compiler:** the functions UE calls use the Windows calling convention (`ms_abi`). GCC 13 wrongly assumes there that a thread-local lookup keeps `rdi` and `rsi`. That locked a mutex at a random address and stopped the game. The `TLS` flag in the `Makefile` avoids the lookup. Test the build of the release container in the game, not only a build made on a newer system.
+
 Run in the repository. None of these start the game.
 
 ```sh

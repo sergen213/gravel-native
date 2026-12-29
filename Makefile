@@ -1,5 +1,8 @@
 CXXFLAGS ?= -O2 -g
 CXXFLAGS += -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Ibuild -ffile-prefix-map=$(CURDIR)=.
+# GCC 13 believes that __tls_get_addr keeps rdi and rsi in ms_abi functions, and then locks a mutex at a random address.
+# The bridge is always preloaded, so its thread locals need no call at all.
+TLS = -ftls-model=initial-exec
 VK_XML ?= /usr/share/vulkan/registry/vk.xml
 
 all: build/gravel-vulkan.so build/check enhance
@@ -21,11 +24,11 @@ build/weather_frag.inc: weather.frag
 	glslangValidator -V --vn weatherFrag $< -o $@.tmp && mv $@.tmp $@
 
 build/weather_pass.o: weather_pass.cpp weather.hpp build/weather_vert.inc build/weather_frag.inc
-	$(CXX) $(CXXFLAGS) -fPIC -fvisibility=hidden -c $< -o $@
+	$(CXX) $(CXXFLAGS) -fPIC $(TLS) -fvisibility=hidden -c $< -o $@
 
 build/weather_timeline.o: weather_timeline.cpp weather.hpp
 	mkdir -p build
-	$(CXX) $(CXXFLAGS) -fPIC -fvisibility=hidden -c $< -o $@
+	$(CXX) $(CXXFLAGS) -fPIC $(TLS) -fvisibility=hidden -c $< -o $@
 
 WEATHER = build/weather_pass.o build/weather_timeline.o
 
@@ -36,7 +39,7 @@ build/timeline-check.so: check_timeline.cpp weather.hpp build/weather_timeline.o
 	$(CXX) $(CXXFLAGS) -shared -fPIC $< build/weather_timeline.o -o $@
 
 build/gravel-vulkan.so: eon.cpp $(BRIDGE) weather_bridge.inc enhance/latency/peek.inc weather.hpp $(WEATHER)
-	$(CXX) $(CXXFLAGS) -shared -fPIC -fvisibility=hidden -Wl,-z,defs $< $(WEATHER) -lvulkan -o $@
+	$(CXX) $(CXXFLAGS) -shared -fPIC $(TLS) -fvisibility=hidden -Wl,-z,defs $< $(WEATHER) -lvulkan -o $@
 
 build/check_uniforms_spv.inc: check_uniforms.comp
 	mkdir -p build
