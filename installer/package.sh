@@ -32,6 +32,7 @@ sums=$(cd "$payload" && find . -type f -printf '%P\0' | sort -z | xargs -0 sha25
 printf '%s\n' "$sums" > "$payload/SHA256SUMS"
 
 doc=usr/share/doc
+install -Dm644 -t $doc/gravel-native "$repo/LICENSE"
 install -Dm644 -t $doc/fidelityfx "$deps/etiyami/third_party/fidelityfx-sdk/LICENSE.txt"
 install -Dm644 -t $doc/fsr4up-vk "$deps"/fsr4up-vk/{LICENSE,THIRD_PARTY_NOTICES.md}
 install -Dm644 -t $doc/cortao "$deps/openunderworld/third_party/cortao/LICENSE"

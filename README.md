@@ -119,7 +119,15 @@ Don't build inside an installed `gravel-native` folder. The installer and the up
 
 [How the engine works and what was fixed](docs/engine.md) · [Changelog](CHANGELOG.md)
 
-## Credits and licences
+## Contributing
+
+Improvements are welcome here, as pull requests to this repository. Please don't publish your own version. [CONTRIBUTING.md](CONTRIBUTING.md) explains how.
+
+## Licence
+
+Source-available, all rights reserved. You may use Gravel Native for free, read its code, and fork it to prepare pull requests. You may not sell it, use it commercially, or publish copies or versions of your own. The [LICENSE](LICENSE) has the exact terms.
+
+## Credits and third-party licences
 
 | Project | Used for | Licence |
 |---|---|---|
