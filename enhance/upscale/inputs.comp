@@ -1,0 +1,31 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, std140) uniform View { vec4 view[114]; };
+layout(binding = 1) uniform texture2D gameDepth;
+layout(binding = 2) uniform texture2D gameVelocity;
+layout(binding = 3, r32f) writeonly uniform image2D depth;
+layout(binding = 4, rg16f) writeonly uniform image2D motion;
+layout(push_constant) uniform Rect { ivec2 offset, size; } rect;
+
+void main() {
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, rect.size))) return;
+    const float z = texelFetch(gameDepth, rect.offset + pixel, 0).x; // Reversed, and 0 is infinitely far.
+    const vec2 encoded = texelFetch(gameVelocity, rect.offset + pixel, 0).xy;
+
+    // Movement on the screen since the last frame, in -1..1 with y up, as UE's temporal AA reads it.
+    vec2 moved;
+    if (encoded.x > 0.0) {
+        moved = encoded * 4.00801611 - 2.00397754;
+    } else {
+        const vec2 screen = (vec2(pixel) + 0.5) / vec2(rect.size) * vec2(2.0, -2.0) + vec2(-1.0, 1.0);
+        const vec4 before = screen.x * view[110] + screen.y * view[111] + z * view[112] + view[113]; // ClipToPrevClip.
+        moved = screen - before.xy / before.w;
+        // One such pixel would stay in the upscaler's history for good.
+        if (any(isnan(moved)) || any(isinf(moved))) moved = vec2(0.0);
+    }
+    imageStore(motion, pixel, vec4(moved * vec2(-0.5, 0.5), 0.0, 0.0));
+    imageStore(depth, pixel, vec4(1.0 - z));
+}

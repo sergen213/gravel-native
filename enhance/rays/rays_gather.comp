@@ -1,0 +1,43 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+// One instance for each draw. UE's matrices stay on the GPU: their memory is slow for the CPU to read.
+layout(local_size_x = 64) in;
+struct Note { uvec2 rows, structure; uint kind, unused[3]; };
+struct Instance { vec4 rows[3]; uint indexAndMask, offsetAndFlags; uvec2 structure; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Notes { Note at[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Instances { Instance at[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Rows { float at[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Camera { float at[]; };
+layout(push_constant) uniform Push { Notes notes; Instances instances; Rows view; Camera camera; uint count; };
+
+vec4 row(Rows r, uint n) { return vec4(r.at[4u * n], r.at[4u * n + 1u], r.at[4u * n + 2u], r.at[4u * n + 3u]); }
+
+void main() {
+    const uint n = gl_GlobalInvocationID.x;
+    // UE's block lives as long as this command buffer, and passes in later ones want it too.
+    if (n < 59u) for (uint k = 0u; k < 4u; ++k) camera.at[4u * n + k] = view.at[4u * n + k];
+    if (n >= count) return;
+    const Note note = notes.at[n];
+    mat4x3 place;
+    if (note.kind == 1u) { // UE's LocalToWorld, and the shift to the camera as its vertex shaders do it.
+        Rows m = Rows(note.rows);
+        place = mat4x3(row(m, 0u).xyz, row(m, 1u).xyz, row(m, 2u).xyz, row(m, 3u).xyz + row(view, 58u).xyz);
+    } else { // x, y and w of clip space are a linear picture of the view, so turning them back needs no division.
+        const vec4 x = row(view, 24u), y = row(view, 25u), z = row(view, 26u);
+        const vec3 right = row(view, 12u).xyz / x.x, up = row(view, 13u).xyz / y.y;
+        place = mat4x3(right, up, row(view, 14u).xyz - right * z.x - up * z.y, row(view, 15u).xyz);
+    }
+    // Rays only work with a perspective view, and the builder only with a matrix that has an inverse.
+    const float size = abs(determinant(mat3(place)));
+    const uint bits = floatBitsToUint(size + abs(place[3].x) + abs(place[3].y) + abs(place[3].z)) & 0x7f800000u;
+    const bool good = row(view, 26u).w == 1.0 && size > 1e-20 && bits != 0x7f800000u;
+    Instance i;
+    const mat3x4 rows = transpose(good ? place : mat4x3(1.0));
+    for (int k = 0; k < 3; ++k) i.rows[k] = rows[k];
+    i.indexAndMask = n | note.kind << 24;
+    i.offsetAndFlags = 5u << 24; // Opaque, and both sides stop a ray.
+    i.structure = good ? note.structure : uvec2(0u);
+    instances.at[n] = i;
+}

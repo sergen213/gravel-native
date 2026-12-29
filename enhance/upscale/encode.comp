@@ -1,0 +1,14 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+// The upscaled picture as UE's back buffer wants it, sRGB in eight bits.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D upscaled;
+layout(binding = 1, rgba8) writeonly uniform image2D finished;
+
+void main() {
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, imageSize(finished)))) return;
+    const vec3 c = clamp(texelFetch(upscaled, pixel, 0).rgb, 0.0, 1.0);
+    imageStore(finished, pixel, vec4(mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92, lessThanEqual(c, vec3(0.0031308))), 1.0));
+}

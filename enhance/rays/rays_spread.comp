@@ -1,0 +1,40 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "rays_occlusion.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// Half size again: a last blur along the surface, wider where the camera is close or few frames are known.
+// It goes into the buffer of the rays, which are no longer needed.
+void main() {
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (!inside(p)) return;
+    const uint index = indexOf(p);
+    const float z = uintBitsToFloat(guides[index].x);
+    const vec2 own = unpackValue(settled[index]);
+    if (z <= 0.0) {
+        rays[index] = floatBitsToUint(1.0);
+        return;
+    }
+    const Lens lens = lensNow();
+    const vec3 position = placeAt(lens, vec2(full(2 * p))) * z, normal = unpackNormal(guides[index].y);
+    const float thick = 1.0 / (1.0 + 0.004 * z), pixel = 2.0 * length(lens.across) * z;
+    const float width = mix(30.0, 8.0, min(own.y / 16.0, 1.0)); // Of the blur, in the world.
+    const int stride = int(clamp(width / pixel, 1.0, 12.0));
+    float weight = 4.0 * (own.y + 0.5);
+    float total = own.x * weight;
+    [[unroll]] for (int y = -1; y <= 1; ++y) [[unroll]] for (int x = -1; x <= 1; ++x) {
+        const ivec2 q = p + ivec2(x, y) * stride;
+        if ((x == 0 && y == 0) || !inside(q)) continue;
+        const uvec2 g = guides[indexOf(q)];
+        const vec3 away = placeAt(lens, vec2(full(2 * q))) * uintBitsToFloat(g.x) - position;
+        if (g.x == 0u) continue;
+        const vec2 other = unpackValue(settled[indexOf(q)]);
+        // Neighbours that know more may help with noise, but not with a shadow that has just arrived.
+        const float alike = max(1.0 - abs(other.x - own.x) / (0.1 + 0.5 / sqrt(own.y + 1.0)), 0.0);
+        const float w = (x == 0 || y == 0 ? 2.0 : 1.0) * (min(other.y, own.y + 2.0) + 0.5) * alike * max(1.0 - abs(dot(away, normal)) * thick, 0.0) *
+                        smoothstep(0.7, 0.95, dot(unpackNormal(g.y), normal));
+        total += w * other.x;
+        weight += w;
+    }
+    rays[index] = floatBitsToUint(total / weight);
+}

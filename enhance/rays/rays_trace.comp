@@ -1,0 +1,67 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#include "rays_occlusion.glsl"
+layout(set = 0, binding = 2) uniform accelerationStructureEXT scene;
+#include "rays_member.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// Neighbours along a Hilbert curve get neighbouring numbers of an additive sequence, so that any small group of pixels
+// covers the hemisphere evenly, in one frame and over time.
+vec3 samplesFor(uvec2 p) {
+    uint n = 0u;
+    for (uint side = 32u; side > 0u; side >>= 1) {
+        const uvec2 bit = uvec2((p.x & side) != 0u, (p.y & side) != 0u);
+        n += side * side * ((3u * bit.x) ^ bit.y);
+        if (bit.y == 0u) {
+            if (bit.x == 1u) p = 63u - (p & 63u);
+            p = p.yx;
+        }
+    }
+    n += 288u * (frame & 63u);
+    // In integers: floats would lose the low bits.
+    return vec3(uvec3(n) * uvec3(3518319155u, 2882110345u, 2360945575u) + 0x80000000u) * exp2(-32.0);
+}
+
+void main() {
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (!inside(p)) return;
+    const uint index = indexOf(p);
+    const ivec2 q = full(2 * p);
+    const float d = texelFetch(depths, origin + q, 0).x;
+    const float z = d > 0.0 ? now[27].z / d : 0.0;
+    const Lens lens = lensNow();
+    if (!(z > 0.0 && z < farthest && hasSurface(placeAt(lens, vec2(q)), z))) {
+        guides[index] = uvec2(0u, floatBitsToUint(z)); // UE knows this pixel better, and it says nothing about its neighbours.
+        rays[index] = 1u;
+        return;
+    }
+    const vec3 position = placeAt(lens, vec2(q)) * z;
+    const vec3 toCamera = -normalize(position);
+    vec3 normal = texelFetch(normals, origin + q, 0).xyz * 2.0 - 1.0;
+    normal = dot(normal, normal) > 0.25 ? normalize(normal) : toCamera;
+    // The material's normal has bumps.
+    const vec3 side = sideAt(lens, q, position, z);
+    if (dot(normal, side) < 0.0) normal = normalize(normal - side * dot(normal, side) + 0.05 * side);
+    guides[index] = uvec2(floatBitsToUint(z), packNormal(normal));
+
+    const vec3 xi = samplesFor(uvec2(p));
+    const float angle = 6.2831853 * xi.x, radius = sqrt(xi.y);
+    const float s = normal.z >= 0.0 ? 1.0 : -1.0, a = -1.0 / (s + normal.z), b = normal.x * normal.y * a;
+    const vec3 t = vec3(1.0 + s * normal.x * normal.x * a, s * b, -s * normal.x), u = vec3(b, s + normal.y * normal.y * a, -normal.y);
+    vec3 along = t * (cos(angle) * radius) + u * (sin(angle) * radius) + normal * sqrt(1.0 - xi.y);
+    const float up = dot(along, side);
+    if (up < 0.0) along -= 2.0 * up * side;
+    // The random length makes an occluder count less with its distance, and any hit is as good as the nearest.
+    // The hardware follows addresses inside the structures here, without lengths. They hold because occlusion() only
+    // runs in the frame whose build() wrote the top level after every structure it names, in submission order, and
+    // because a structure that is dropped stays in memory until the GPU has finished the frames that may trace it.
+    // Written so that numbers that are not finite send no ray.
+    const bool sound = dot(position, position) < 1e12 && dot(along, along) < 4.0 && dot(side, side) < 4.0;
+    rayQueryEXT ray;
+    rayQueryInitializeEXT(ray, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 0xffu,
+                          sound ? position + side * (0.2 + 0.001 * z) : vec3(0.0), 0.0, sound ? along : vec3(0.0, 0.0, 1.0),
+                          sound ? reach * xi.z : 0.0);
+    while (rayQueryProceedEXT(ray)) {}
+    rays[index] = rayQueryGetIntersectionTypeEXT(ray, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1u : 0u;
+}

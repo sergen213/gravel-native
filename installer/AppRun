@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+# Steam and the desktop can export paths to incompatible Qt plugins.
+unset QT_QPA_PLATFORM_PLUGIN_PATH QT_QPA_PLATFORMTHEME QT_STYLE_OVERRIDE
+export QT_PLUGIN_PATH="$APPDIR/usr/lib/qt6/plugins"
+export LD_LIBRARY_PATH="$APPDIR/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+case $APPDIR in
+    */appimage_extracted_*) ;;
+    *) exec "$APPDIR/usr/bin/gravel-native-installer" "$@" ;;
+esac
+# Without FUSE the runtime unpacks into the temporary folder, often memory, and fails to clean up:
+# musl's nftw() does nothing when it is allowed no descriptors.
+status=0
+# Stopped during a conversion: wait until the installer has cleaned up, then do the same here.
+trap : HUP INT TERM
+"$APPDIR/usr/bin/gravel-native-installer" "$@" || status=$?
+LD_LIBRARY_PATH='' rm -rf -- "$APPDIR"
+exit "$status"

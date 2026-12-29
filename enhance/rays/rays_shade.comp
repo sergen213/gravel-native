@@ -1,0 +1,31 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "rays_sun.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// Full size. Where the half pixels around agree, so does this one. At the edge of a shadow or of an object it asks itself.
+// UE keeps the square root of the light in its mask: the shadow map in red and green, everything that applies on top of it
+// in blue. Its light shader multiplies blue in, so that is the only channel that changes, and it only gets darker.
+void main() {
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, size))) return;
+    const uvec4 old = uvec4(texelFetch(mask, origin + full(p), 0) * 255.0 + 0.5);
+    const float d = texelFetch(depths, origin + full(p), 0).x;
+    uint blue = old.b;
+    if (d > 0.0 && blue > 0u) {
+        const float z = now[27].z / d;
+        float low = 1.0, high = 0.0, sum = 0.0;
+        bool same = true;
+        [[unroll]] for (int i = 0; i < 4; ++i) {
+            const uvec2 h = halves[indexOf((p >> 1) + ivec2(i & 1, i >> 1) * (p & 1))];
+            const float value = uintBitsToFloat(h.y);
+            same = same && abs(uintBitsToFloat(h.x) - z) < 0.02 * z;
+            low = min(low, value);
+            high = max(high, value);
+            sum += 0.25 * value;
+        }
+        const float sun = same && high - low < 0.1 ? sum : sunAt(lensNow(), p, z);
+        blue = min(blue, uint(float(blue) * sqrt(clamp(sun, 0.0, 1.0)) + 0.5));
+    }
+    pixels[uint(full(p).y * size.x + full(p).x)] = blue | old.g << 8 | old.r << 16 | old.a << 24; // As B8G8R8A8 lies in memory.
+}

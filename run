@@ -1,0 +1,59 @@
+#!/bin/bash
+# Steam launch option: ./gravel-native/run %command%
+set -euo pipefail
+here=$(dirname -- "$(realpath -- "$0")")
+
+if [[ ${1-} != --direct ]]; then
+    # Check in the background. Only an already downloaded, verified release is installed at startup, before the game loads anything.
+    installer="$here/Gravel-Native-Installer-x86_64.AppImage"
+    if [[ ${GRAVEL_AUTO_UPDATE:-1} != 0 && -x $installer && ! -e $here/.git && ! -e $here/Makefile ]]; then
+        if [[ -f $here/.update-ready ]]; then
+            LD_PRELOAD='' LD_LIBRARY_PATH='' APPIMAGE_EXTRACT_AND_RUN=1 "$installer" --apply || :
+        elif [[ ! -f $here/.last-check || -n $(find "$here/.last-check" -mtime +0 -print) ]]; then
+            LD_PRELOAD='' LD_LIBRARY_PATH='' APPIMAGE_EXTRACT_AND_RUN=1 "$installer" --check </dev/null >/dev/null 2>&1 &
+        fi
+    fi
+    # Keep Steam's runtime and overlay wrappers outside the game-only preload.
+    prefix=()
+    for word in "$@"; do
+        case ${word##*/} in
+            gravel.run|gravel.x86_64) exec "${prefix[@]}" "$here/run" --direct "${@:${#prefix[@]}+1}" ;;
+        esac
+        prefix+=("$word")
+    done
+    echo 'Gravel Native: Expected the Linux game command. Use ./gravel-native/run %command% without Proton.' >&2
+    (( $# )) || exit 1
+    exec "$@"
+fi
+shift
+
+command=("$@")
+stock() {
+    printf 'Gravel Native: %s Starting the stock game.\n' "$*" >&2
+    exec "${command[@]}"
+}
+game="$here/game"
+missing=()
+need() { [[ -s $here/$1 ]] || missing+=("  gravel-native/$1"); }
+need build/gravel-vulkan.so
+[[ ${GRAVEL_ENHANCE-} == 0 ]] || need build/gravel-enhance.so
+paks=game/gravel/Content/Paks/pakchunk0-WindowsNoEditor
+for file in game/gravel.x86_64 game/Engine/GlobalShaderCache-SF_VULKAN_SM5.bin \
+            game/gravel/Content/ShaderArchive-SF_VULKAN_SM5.ushaderbytecode "${paks}"_{1,2,3}_P.pak; do
+    need "$file"
+done
+if (( ${#missing[@]} )); then
+    printf '%s\n' "${missing[@]}" >&2
+    stock 'The files above are missing. Install Gravel Native again, or build them in a source checkout.'
+fi
+supported=8041b51811241dbd9bfe6fb17c66dbc44c4d01d8e36283b2d71ae8ef3a7221ab
+if [[ $(sha256sum < "$game/gravel.x86_64") != "$supported "* ]] || ! cmp -s "$game/gravel.x86_64" "$here/../gravel.x86_64"; then
+    stock 'This version of the game is not supported yet.'
+fi
+shift
+cd -- "$game"
+export SDL_VIDEODRIVER=x11 GRAVEL_WEATHER=1
+# The loader expands $ORIGIN. A full path would break on spaces.
+# shellcheck disable=SC2016
+export LD_PRELOAD='$ORIGIN/../build/gravel-vulkan.so'${LD_PRELOAD:+:"$LD_PRELOAD"}
+exec ./gravel.x86_64 -vulkan "$@"

@@ -1,0 +1,6 @@
+/build/
+/game/
+__pycache__/
+.ruff_cache/
+*.AppImage
+*.zip

@@ -1,0 +1,314 @@
+--- a/src/fsr4up.cpp
++++ b/src/fsr4up.cpp
+@@ -32,5 +32,5 @@
+ // Threads: one context is single-threaded, as AMD's is. Frames in flight: up to RING - 1 frames of one context's work may
+ // be on the GPU unfinished. ffxDestroyContext does not wait for the GPU: the caller must have finished the work.
+-#include <vulkan/vulkan.h>
++#include <volk.h>
+ 
+ #include <algorithm>
+@@ -53,5 +53,5 @@
+ 
+ // (AMD's header marks the entry points __declspec(dllexport): here that is default visibility, with everything else hidden)
+-#define __declspec(x) __attribute__((visibility("default")))
++#define __declspec(x)
+ #include "ffx/api/include/ffx_api.h"
+ #include "ffx/api/include/ffx_api_types.h"
+@@ -124,5 +124,5 @@
+     X(ResetDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) X(CmdBindPipeline)                        \
+     X(CmdBindDescriptorSets) X(CmdDispatch) X(CmdPipelineBarrier) X(CmdCopyBuffer) X(CmdCopyBufferToImage)             \
+-    X(CmdClearColorImage)
++    X(CmdClearColorImage) X(CmdFillBuffer)
+ struct Vk {
+ #define DECL(n) PFN_vk##n n = nullptr;
+@@ -180,5 +180,4 @@
+     std::map<uint16_t, Pipe> pipes;   // by GEN_MODULES index, made on first use
+     VkDescriptorPool pools[RING]{};
+-    std::vector<VkImageView> views[RING];
+ 
+     bool initialised = false;   // (our images out of UNDEFINED, the uploads done)
+@@ -379,10 +378,12 @@
+     ok = ok && c.vk.CreateShaderModule(c.device, &si, nullptr, &module) == VK_SUCCESS;
+     if (ok) {
+-        // (AMD's DLL builds the FSR 4 passes for 32-wide subgroups, and the others as the driver likes: traced)
++        // AMD's DLL requires 32-wide subgroups for every FSR 4 pass. The INT8 passes give the same bits at any width, and
++        // RADV's default of 64 is up to a third faster except here: pass 11, and Full INT8's postpass at 4K.
++        const bool narrow = strstr(m.entry, "_pass11") || (c.net == &GEN_NETS[NET_I8] && strstr(m.entry, "_postpass"));
+         VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sub{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
+         sub.requiredSubgroupSize = 32;
+         VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+         ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+-        ci.stage.pNext = strncmp(m.entry, "fsr4_", 5) == 0 ? &sub : nullptr;
++        ci.stage.pNext = narrow ? &sub : nullptr;
+         ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT, ci.stage.module = module, ci.stage.pName = m.entry;
+         ci.layout = p.layout;
+@@ -407,5 +408,4 @@
+     }
+     for (uint32_t s = 0; s < RING; s++) {
+-        for (VkImageView v : c->views[s]) c->vk.DestroyImageView(c->device, v, nullptr);
+         if (c->pools[s]) c->vk.DestroyDescriptorPool(c->device, c->pools[s], nullptr);
+     }
+@@ -470,4 +470,5 @@
+ 
+ // ---------------------------------------------------------------- the device's support
++#ifndef SOTR_FULL_INT8
+ /// The Vulkan loader's physical device functions (the process has the loader: the caller made a device)
+ struct Loader {
+@@ -694,4 +695,6 @@
+ }
+ 
++#endif
++
+ const ffxApiHeader* find(const ffxApiHeader* h, uint64_t type) {
+     for (; h; h = h->pNext)
+@@ -708,20 +711,6 @@
+     bool first = true;
+ 
+-    void barrier(bool transfer_before = false) {
+-        VkMemoryBarrier m{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+-        m.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+-        m.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+-        c.vk.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | (transfer_before ? VK_PIPELINE_STAGE_HOST_BIT : 0),
+-                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &m, 0, nullptr, 0, nullptr);
+-    }
+-    void layout(VkImage im, VkImageLayout from, VkImageLayout to) {
+-        VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+-        b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
+-        b.dstAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
+-        b.oldLayout = from, b.newLayout = to;
+-        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+-        b.image = im, b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+-        c.vk.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+-    }
++    // Between two passes. Their inputs from outside are ordered once, in dispatch_upscale().
++    void barrier() { sotr::barrier(cb, sotr::computeWrite, sotr::computeRead | sotr::computeWrite); }
+ };
+ 
+@@ -729,9 +718,10 @@
+ struct Bindings {
+     VkImageView image[RES_COUNT]{};
++    VkImageLayout color_layout{};   // (the caller's: only sampled, so it stays as it is)
+     VkBuffer buffer[RES_COUNT]{};
+     VkDeviceSize offset[RES_COUNT]{}, range[RES_COUNT]{};
+ };
+ 
+-bool run(Recorder& r, uint16_t module, const Bindings& b, const uint32_t groups[3]) {
++bool run(Recorder& r, uint16_t module, const Bindings& b, const uint32_t groups[3], bool overlap = false) {
+     Pipe* p = pipe(r.c, module);
+     if (!p) return false;
+@@ -759,5 +749,5 @@
+             }
+             w[i].descriptorType = g.kind == KIND_SAMPLED ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+-            ii[i] = {VK_NULL_HANDLE, b.image[g.res], VK_IMAGE_LAYOUT_GENERAL}, w[i].pImageInfo = &ii[i];
++            ii[i] = {VK_NULL_HANDLE, b.image[g.res], g.res == RES_COLOR ? b.color_layout : VK_IMAGE_LAYOUT_GENERAL}, w[i].pImageInfo = &ii[i];
+             break;
+         case KIND_UBO:
+@@ -773,5 +763,5 @@
+     }
+     r.c.vk.UpdateDescriptorSets(r.c.device, m.bind_count, w, 0, nullptr);
+-    if (!r.first) r.barrier();
++    if (!r.first && !overlap) r.barrier();
+     r.first = false;
+     r.c.vk.CmdBindPipeline(r.cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipeline);
+@@ -781,5 +771,17 @@
+ }
+ 
+-ffxReturnCode_t dispatch_upscale(Context& c, const ffxDispatchDescUpscale& d) {
++// Borrow the layer's views: it fences their lifetime along with these images.
++struct LayerUpscale {
++    ffxDispatchDescUpscale desc;
++    VkImageView color, depth, motion, output;
++};
++
++struct LayerBackend {
++    ffxCreateBackendVKDesc desc;
++    GenNetId net;
++};
++
++ffxReturnCode_t dispatch_upscale(Context& c, const LayerUpscale& layer) {
++    const auto& d = layer.desc;
+     VkCommandBuffer cb = (VkCommandBuffer)d.commandList;
+     if (!cb || !d.color.resource || !d.depth.resource || !d.motionVectors.resource || !d.output.resource) {
+@@ -804,41 +806,29 @@
+     const uint32_t slot = c.slot;
+     c.slot = (c.slot + 1) % RING;
+-    for (VkImageView v : c.views[slot]) c.vk.DestroyImageView(c.device, v, nullptr);
+-    c.views[slot].clear();
+-    c.vk.ResetDescriptorPool(c.device, c.pools[slot], 0);
++    if (c.vk.ResetDescriptorPool(c.device, c.pools[slot], 0) != VK_SUCCESS) return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+     Recorder r{c, cb, c.pools[slot], slot};
+ 
+-    auto ext = [&](const FfxApiResource& res, bool uav) {
++    auto ext = [](const FfxApiResource& res, VkImageView view) {
+         Ext e;
+-        e.image = (VkImage)res.resource, e.format = vk_format(res.description.format, uav), e.layout = layout_of_state(res.state);
+-        e.width = res.description.width, e.height = res.description.height;
+-        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+-        vi.image = e.image, vi.viewType = VK_IMAGE_VIEW_TYPE_2D, vi.format = e.format;
+-        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+-        if (c.vk.CreateImageView(c.device, &vi, nullptr, &e.view) == VK_SUCCESS) c.views[slot].push_back(e.view);
+-        else e.view = VK_NULL_HANDLE;
++        e.image = (VkImage)res.resource;
++        e.layout = layout_of_state(res.state);
++        e.view = view;
+         return e;
+     };
+-    Ext color = ext(d.color, false), depth = ext(d.depth, false), motion = ext(d.motionVectors, false), output = ext(d.output, true);
+-    Ext exposure = d.exposure.resource ? ext(d.exposure, false) : Ext{};
+-    if (!color.view || !depth.view || !motion.view || !output.view || (d.exposure.resource && !exposure.view)) return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
++    Ext color = ext(d.color, layer.color), depth = ext(d.depth, layer.depth), motion = ext(d.motionVectors, layer.motion), output = ext(d.output, layer.output);
++    if (!color.view || !depth.view || !motion.view || !output.view) return FFX_API_RETURN_ERROR_PARAMETER;
+ 
+-    // what the caller wrote before made visible to the passes (AMD's DLL always starts with a barrier, whatever the
+-    // resources' states), and the caller's images in GENERAL for the frame, back to their own layouts after
+-    {
+-        VkMemoryBarrier m{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+-        m.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+-        m.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+-        c.vk.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &m,
+-                                0, nullptr, 0, nullptr);
+-    }
+-    std::vector<Ext*> callers = {&color, &depth, &motion, &output};
+-    if (exposure.image) callers.push_back(&exposure);
+-    for (Ext* e : callers)
+-        if (e->layout != VK_IMAGE_LAYOUT_GENERAL) r.layout(e->image, e->layout, VK_IMAGE_LAYOUT_GENERAL);
++    if (depth.layout != VK_IMAGE_LAYOUT_GENERAL || motion.layout != VK_IMAGE_LAYOUT_GENERAL || output.layout != VK_IMAGE_LAYOUT_GENERAL)
++        return FFX_API_RETURN_ERROR_PARAMETER;
++    // The layer's compute pass wrote the inputs, and the passes of the last frame the history. The caller orders the output.
++    r.barrier();
+     // our own images: out of UNDEFINED once; the default exposure (1, 1), the SPD counter (0) and the initializer uploaded
+     if (!c.initialised) {
++        std::vector<VkImageMemoryBarrier2> fresh;
+         for (Image* im : {&c.recurrent, &c.history, &c.reprojected, &c.rcas_tmp, &c.autoexp, &c.exposure1, &c.spd_atomic, &c.spd_mip5, &c.debug_vis})
+-            if (im->image) r.layout(im->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
++            if (im->image)
++                fresh.push_back(sotr::imageBarrier(im->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, sotr::untouched,
++                                                   sotr::computeRead | sotr::computeWrite | sotr::transferWrite));
++        sotr::barrier(cb, {}, fresh);
+         VkBufferImageCopy bc{};
+         bc.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, bc.imageExtent = {1, 1, 1};
+@@ -850,5 +840,5 @@
+         copy.srcOffset = c.net->init_size;
+         c.vk.CmdCopyBuffer(cb, c.init_staging.buffer, c.init_ultra.buffer, 1, &copy);
+-        r.barrier(true);
++        sotr::barrier(cb, sotr::transferWrite, sotr::computeRead | sotr::computeWrite);
+         c.initialised = true;
+     }
+@@ -865,4 +855,15 @@
+         say(false, "network (re)started: the %s preset", c.ultra ? "ultra performance" : "standard");
+     }
++    if (d.reset || restart) {
++        // The first pass after a reset still reads these: the last exposure is blended in, and a NaN there or in the
++        // history never leaves again. Fresh memory is not zero, for example after a GPU reset.
++        sotr::barrier(cb, sotr::computeWrite | sotr::transferWrite, sotr::transferWrite);
++        const VkClearColorValue zero{};
++        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++        for (Image* im : {&c.recurrent, &c.history, &c.reprojected, &c.rcas_tmp, &c.autoexp, &c.spd_mip5})
++            if (im->image) c.vk.CmdClearColorImage(cb, im->image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
++        c.vk.CmdFillBuffer(cb, c.scratch.buffer, 0, VK_WHOLE_SIZE, 0);
++        sotr::barrier(cb, sotr::transferWrite, sotr::computeRead | sotr::computeWrite);
++    }
+     c.have_last = true, c.last_colour = colour, c.last_rw = rw, c.last_rh = rh, c.last_w = W, c.last_h = H;
+ 
+@@ -904,6 +905,7 @@
+     b.image[RES_HISTORY] = c.history.view, b.image[RES_RECURRENT] = c.recurrent.view, b.image[RES_REPROJECTED] = c.reprojected.view;
+     b.image[RES_AUTOEXP] = c.autoexp.view, b.image[RES_SPD_ATOMIC] = c.spd_atomic.view, b.image[RES_SPD_MIP5] = c.spd_mip5.view;
++    b.color_layout = color.layout;
+     b.image[RES_COLOR] = color.view, b.image[RES_DEPTH] = depth.view, b.image[RES_MOTION] = motion.view;
+-    b.image[RES_EXPOSURE] = exposure.view ? exposure.view : c.exposure1.view;
++    b.image[RES_EXPOSURE] = c.exposure1.view;
+     b.image[RES_MLSR_OUT] = d.enableSharpening ? c.rcas_tmp.view : output.view;
+     b.image[RES_DEBUG_VIS] = c.debug_vis.view;
+@@ -934,7 +936,11 @@
+     pass_groups(preset.groups[0], GEN_MODULES[pre], W, H, tensors, g);
+     ok = ok && run(r, pre, b, g);
++    // A border pass zeroes the rim around what the network pass before it writes. It touches nothing that pass reads, and at
++    // a network's largest size nothing it writes either, so both can run at once. A smaller image may spill into the rim.
++    const bool full = W == c.bucket->max_w && H == c.bucket->max_h;
+     for (int place = 0; place < net.passes && ok; place++) {
+-        pass_groups(preset.groups[1 + place], GEN_MODULES[preset.model[place]], W, H, tensors, g);
+-        ok = run(r, preset.model[place], b, g);
++        const GenModule& m = GEN_MODULES[preset.model[place]];
++        pass_groups(preset.groups[1 + place], m, W, H, tensors, g);
++        ok = run(r, preset.model[place], b, g, full && place > 0 && m.post_tensor >= 0);
+     }
+     const uint16_t post = preset.postpass[postpass_key(cf, df)];
+@@ -977,13 +983,4 @@
+         ok = run(r, GEN_DEBUG, b, g);
+     }
+-    {   // (the output, and anything else written, made visible to whatever the caller records next)
+-        VkMemoryBarrier m{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+-        m.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+-        m.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+-        c.vk.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &m,
+-                                0, nullptr, 0, nullptr);
+-    }
+-    for (Ext* e : callers)
+-        if (e->layout != VK_IMAGE_LAYOUT_GENERAL) r.layout(e->image, VK_IMAGE_LAYOUT_GENERAL, e->layout);
+     c.frames++;
+     return ok ? FFX_API_RETURN_OK : FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+@@ -1029,11 +1026,6 @@
+             return FFX_API_RETURN_NO_PROVIDER;
+         }
+-    // (AMD's DLL answers NO_PROVIDER for 4.1.2 on a device that cannot run it: traced on an iGPU without cooperative matrices)
+-    std::string missing, how;
+-    const int net = choose_net(be->deviceContext.vkPhysicalDevice, &missing, &how);
+-    if (net < 0) {
+-        say(true, "no FSR 4.1.2 on this device: it lacks %s", missing.c_str());
+-        return FFX_API_RETURN_NO_PROVIDER;
+-    }
++    // The layer checked and enabled both networks' features when creating the device.
++    const int net = ((const LayerBackend*)be)->net;
+     void* mem = memCb && memCb->alloc ? memCb->alloc(memCb->pUserData, sizeof(Context)) : ::operator new(sizeof(Context), std::nothrow);
+     if (!mem) return FFX_API_RETURN_ERROR_MEMORY;
+@@ -1046,8 +1038,6 @@
+     DEVICE_FUNCS(LOAD)
+ #undef LOAD
+-    // (the physical device's memory types: through the loader, which the process has, since the caller made a device)
+-    void* loader = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_NOLOAD);
+-    if (!loader) loader = dlopen("libvulkan.so.1", RTLD_NOW);
+-    const auto gpdmp = loader ? (PFN_vkGetPhysicalDeviceMemoryProperties)dlsym(loader, "vkGetPhysicalDeviceMemoryProperties") : nullptr;
++    // Our physical device is a downstream layer handle, not a loader handle.
++    const auto gpdmp = vkGetPhysicalDeviceMemoryProperties;
+     if (!loaded || !gpdmp) {
+         say(true, "the device's functions are not all there");
+@@ -1069,5 +1059,4 @@
+     ok = ok && make_image(*c, c->history, VK_FORMAT_R16G16B16A16_SFLOAT, W, H);
+     ok = ok && make_image(*c, c->reprojected, VK_FORMAT_R16G16B16A16_SFLOAT, W, H);
+-    ok = ok && make_image(*c, c->rcas_tmp, VK_FORMAT_R16G16B16A16_SFLOAT, W, H);
+     ok = ok && make_image(*c, c->autoexp, VK_FORMAT_R32_SFLOAT, 2, 1);
+     ok = ok && make_image(*c, c->exposure1, VK_FORMAT_R32G32_SFLOAT, 1, 1);
+@@ -1112,5 +1101,5 @@
+         return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+     }
+-    say(false, "context: %ux%u from up to %ux%u, flags 0x%x, the %s network for up to %ux%u", W, H, c->max_rw, c->max_rh, c->flags, how.c_str(),
++    say(false, "context: %ux%u from up to %ux%u, flags 0x%x, the %s network for up to %ux%u", W, H, c->max_rw, c->max_rh, c->flags, c->net->amd_name,
+         c->bucket->max_w, c->bucket->max_h);
+     *context = (ffxContext)c;
+@@ -1126,4 +1115,5 @@
+ }
+ 
++#ifndef SOTR_FULL_INT8
+ ffxReturnCode_t ffxConfigure(ffxContext* context, const ffxConfigureDescHeader* desc) {
+     if (!desc) return FFX_API_RETURN_ERROR_PARAMETER;
+@@ -1256,3 +1246,4 @@
+ }
+ 
++#endif
+ } // extern "C"
+--- a/tools/setup.py
++++ b/tools/setup.py
+@@ -56,4 +56,6 @@
+                      'inits': [init_blob(net[k], n + ' ' + k) for k in ('initializer', 'initializer_ultra')],
+                      'buckets': [dict(b, presets=[b['standard'], b['ultra']]) for b in net['buckets']]})
++    # Only ship Full INT8 and Lite. Keep both presets, all output sizes and the shared passes.
++    nets = [net for net in nets if net['name'] in ('i8', 'lite')]
+     by_sha = {}
+     for off, csize, blob in streams(d):
+@@ -65,5 +67,5 @@
+             for p in b['presets']:
+                 want += p['model'] + p['prepass'] + p['postpass']
+-        if net['name'] == 'fp8': want += [MODEL['extra'][k] for k in EXTRA]
++    want += [MODEL['extra'][k] for k in EXTRA]
+     order = list(dict.fromkeys(want))
+     missing = [s for s in order if s not in by_sha]

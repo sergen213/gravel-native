@@ -1,0 +1,16 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+// The rendered part of UE's colour, linear and as an image of exactly that size, which is what FSR 4 needs.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D gameColor;
+layout(binding = 1, rgba16f) writeonly uniform image2D color;
+layout(push_constant) uniform Source { ivec2 offset, size; uint encoded; } source; // Encoded: finished for the display, sRGB.
+
+void main() {
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, source.size))) return;
+    vec3 c = texelFetch(gameColor, source.offset + pixel, 0).rgb;
+    if (source.encoded != 0) c = mix(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, lessThanEqual(c, vec3(0.04045)));
+    imageStore(color, pixel, vec4(c, 1.0));
+}

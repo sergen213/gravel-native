@@ -1,0 +1,26 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "cortao_common.glsl"
+
+// Full size. A tent of 1.5 half pixels, but neighbours at another distance count for little. Plain bilinear would leave
+// the even pixels noisier than the odd ones.
+layout(local_size_x = 8, local_size_y = 8) in;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, size))) return;
+    float depth = texelFetch(cameraDepth, origin + p, 0).r;
+    float visibility = 1.0;
+    if (depth > 0.0) {
+        float distance = rows[27].z / depth;
+        vec2 sum = vec2(0);
+        [[unroll]] for (int y = -1; y <= 1; ++y) [[unroll]] for (int x = -1; x <= 1; ++x) {
+            vec2 tent = max(1.5 - abs(vec2(x, y) - vec2(p & 1) * 0.5), 0.0);
+            ivec2 q = clamp((p >> 1) + ivec2(x, y), ivec2(0), resolution() - 1);
+            float other = uintBitsToFloat(data[uint(q.y * resolution().x + q.x)]);
+            float weight = tent.x * tent.y / (0.001 + abs(other / distance - 1.0));
+            sum += weight * vec2(uintBitsToFloat(data[filteredAt(q)]), 1.0);
+        }
+        visibility = sum.x / sum.y;
+    }
+    imageStore(mask, origin + p, vec4(visibility));
+}

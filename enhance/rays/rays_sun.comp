@@ -1,0 +1,13 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "rays_sun.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// Every second pixel in both directions.
+void main() {
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (!inside(p)) return;
+    const ivec2 q = full(2 * p);
+    const float d = texelFetch(depths, origin + q, 0).x, z = d > 0.0 ? now[27].z / d : 0.0;
+    halves[indexOf(p)] = uvec2(floatBitsToUint(z), floatBitsToUint(d > 0.0 ? sunAt(lensNow(), q, z) : 1.0));
+}

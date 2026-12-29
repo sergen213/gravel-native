@@ -1,0 +1,51 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#include "rays_occlusion.glsl"
+layout(set = 0, binding = 2) uniform accelerationStructureEXT scene;
+#include "rays_member.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// Visibility from the half pixels around that have one, and its weight. A tent, in which neighbours at another distance
+// count for little, as for CORTAO.
+vec2 around(ivec2 p, float z, int far, float width) {
+    vec2 sum = vec2(0.0);
+    for (int y = -far; y <= far; ++y) for (int x = -far; x <= far; ++x) {
+        const vec2 tent = max(width - abs(vec2(x, y) - vec2(p & 1) * 0.5), 0.0);
+        const uint index = indexOf((p >> 1) + ivec2(x, y));
+        const float other = uintBitsToFloat(guides[index].x);
+        if (!(other > 0.0)) continue;
+        const float w = tent.x * tent.y / (0.001 + abs(other / z - 1.0));
+        sum += w * vec2(uintBitsToFloat(rays[index]), 1.0);
+    }
+    return sum;
+}
+
+// Full size. Pixels that the ray scene does not have are left alone, so they keep what UE has drawn there. That is decided for
+// each pixel by what it shows itself, never by its neighbours: then it changes at the edge of a leaf only when the leaf does.
+void main() {
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, size))) return;
+    const float d = texelFetch(depths, origin + full(p), 0).x;
+    const float z = d > 0.0 ? now[27].z / d : 0.0;
+    if (!(z > 0.0 && z < farthest)) return;
+    // On a flat surface 1 / z is linear in the picture. So when it is the mean of the half pixels on both sides, this pixel is
+    // of their surface, and they have asked already.
+    float mean = 0.0;
+    int members = 0;
+    [[unroll]] for (int i = 0; i < 4; ++i) {
+        const uvec2 g = guides[indexOf((p >> 1) + ivec2(i & 1, i >> 1) * (p & 1))];
+        members += g.x != 0u ? 1 : 0;
+        mean += 0.25 / uintBitsToFloat(g.x != 0u ? g.x : g.y);
+    }
+    const bool agreed = (members == 4 || members == 0) && abs(mean * z - 1.0) < 0.002;
+    if (agreed ? members == 0 : !hasSurface(placeAt(lensNow(), vec2(p)), z)) return;
+
+    vec2 sum = around(p, z, 1, 1.5);
+    // Seen through leaves, with nothing but leaves next to it.
+    if (!(sum.y > 0.0)) sum = around(p, z, 3, 4.0);
+    if (!(sum.y > 0.0)) return; // A slit one pixel wide.
+    // Towards the end of the rays UE's own occlusion takes over, without a line.
+    const float ours = 1.0 - smoothstep(0.75 * farthest, farthest, z), visibility = sum.x / sum.y;
+    imageStore(target, origin + p, vec4(ours < 1.0 ? mix(imageLoad(target, origin + p).x, visibility, ours) : visibility));
+}

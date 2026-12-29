@@ -1,0 +1,62 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_samplerless_texture_functions : require
+
+// Follows the camera's own ray through every pixel and compares where it ends with UE's depth.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D depth;
+layout(set = 0, binding = 1) uniform accelerationStructureEXT scene;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Rows { float at[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Marks { uint at[]; };
+// Three results for each kind of draw, sky, pixels of draws that the bridge did not see, and how many of the pixels with
+// something too near have their own surface behind it. In between what the test of the occlusion gets wrong. Then the picture.
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Results { uint counts[16]; uint picture[]; };
+layout(push_constant) uniform Push { Rows view; Marks marks; Results results; ivec2 offset; uvec2 size; uint width, draw; };
+
+const uint agrees = 0u, nearer = 1u, farther = 2u, sky = 12u, unknown = 13u, covered = 14u;
+const uint missed = 9u, taken = 10u; // What rays_member.glsl gets wrong: solid pixels, and others.
+shared uint seen[16];
+
+float row(uint n, uint k) { return view.at[4u * n + k]; }
+vec3 row3(uint n) { return vec3(row(n, 0u), row(n, 1u), row(n, 2u)); }
+uint shade(float z) { return uint(255.0 * clamp(1.0 - log2(max(z, 10.0) / 10.0) / 14.0, 0.0, 1.0)); }
+
+#include "rays_member.glsl"
+
+void main() {
+    if (gl_LocalInvocationIndex < 16u) seen[gl_LocalInvocationIndex] = 0u;
+    barrier();
+    const uvec2 at = gl_GlobalInvocationID.xy;
+    if (all(lessThan(at, size))) {
+        const ivec2 pixel = ivec2(at) + offset;
+        const float d = texelFetch(depth, pixel, 0).x;
+        const float near = row(27u, 2u), z = d > 0.0 ? near / d : 0.0;
+        const uint mark = marks.at[uint(pixel.y) * width + uint(pixel.x)];
+        const uint kind = (mark & ~3u) == (floatBitsToUint(d) & ~3u) ? mark & 3u : 0u;
+        const vec2 ndc = vec2(2.0, -2.0) * (vec2(at) + 0.5) / vec2(size) + vec2(-1.0, 1.0);
+        const vec2 plane = (ndc - vec2(row(26u, 0u), row(26u, 1u))) / vec2(row(24u, 0u), row(25u, 1u));
+        // One unit along the view for each unit of t, so t is the depth.
+        const vec3 along = row3(12u) * plane.x + row3(13u) * plane.y + row3(14u);
+        rayQueryEXT ray;
+        rayQueryInitializeEXT(ray, scene, gl_RayFlagsOpaqueEXT, 0xffu, row3(15u), 0.5 * near, along, 1e7);
+        while (rayQueryProceedEXT(ray)) {}
+        const bool hit = rayQueryGetIntersectionTypeEXT(ray, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+        const float t = hit ? rayQueryGetIntersectionTEXT(ray, true) : 1e7;
+        const uint result = abs(t - z) <= 0.01 * z ? agrees : t < z ? nearer : farther;
+        const uint slot = d <= 0.0 ? sky : kind == 0u ? unknown : 3u * (kind - 1u) + result;
+        atomicAdd(seen[slot], 1u);
+        if (kind != 0u && slot != sky && hasSurface(along, z) != (kind != 3u)) atomicAdd(seen[kind == 3u ? taken : missed], 1u);
+        if (slot == 1u || slot == 4u) { // Is the surface of the picture there too, behind what the ray met?
+            rayQueryInitializeEXT(ray, scene, gl_RayFlagsOpaqueEXT, 0xffu, row3(15u), 0.99 * z, along, 1.01 * z);
+            while (rayQueryProceedEXT(ray)) {}
+            if (rayQueryGetIntersectionTypeEXT(ray, true) != gl_RayQueryCommittedIntersectionNoneEXT) atomicAdd(seen[covered], 1u);
+        }
+        if (draw != 0u)
+            results.picture[at.y * size.x + at.x] = (d > 0.0 ? shade(z) : 0u) | (hit ? shade(t) : 0u) << 8 | slot << 16;
+    }
+    barrier();
+    if (gl_LocalInvocationIndex < 16u && seen[gl_LocalInvocationIndex] != 0u)
+        atomicAdd(results.counts[gl_LocalInvocationIndex], seen[gl_LocalInvocationIndex]);
+}

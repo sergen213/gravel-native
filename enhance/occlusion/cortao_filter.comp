@@ -1,0 +1,35 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "cortao_common.glsl"
+#define CORTAO_LARGE_FILTER 1
+#define CORTAO_FILTER_SYMMETRY 1
+#include "CORTAOFilterPass.h"
+
+// The four pixels around a corner in the order of textureGather. Outside is sky, which weighs nothing.
+const ivec2 corners[4] = {ivec2(-1, 0), ivec2(0, 0), ivec2(0, -1), ivec2(-1, -1)};
+bool inside(ivec2 p) { return all(greaterThanEqual(p, ivec2(0))) && all(lessThan(p, resolution())); }
+uvec4 cortao_gatherPackedData(vec2 uv, ivec2 offset) {
+    ivec2 corner = ivec2(uv * vec2(resolution()) + 0.5) + offset;
+    uvec4 result;
+    [[unroll]] for (int i = 0; i < 4; ++i) {
+        ivec2 p = corner + corners[i];
+        result[i] = inside(p) ? data[uint(p.y * resolution().x + p.x)] : 0u;
+    }
+    return result;
+}
+vec4 cortao_gatherSSAO(vec2 uv, ivec2 offset) {
+    ivec2 corner = ivec2(uv * vec2(resolution()) + 0.5) + offset;
+    vec4 result;
+    [[unroll]] for (int i = 0; i < 4; ++i) {
+        ivec2 p = corner + corners[i];
+        result[i] = inside(p) ? uintBitsToFloat(data[rawAt(p)]) : 0.0;
+    }
+    return result;
+}
+void cortao_writeFilterOutput(ivec2 p, float visibility) { data[filteredAt(p)] = floatBitsToUint(visibility); }
+
+layout(local_size_x = 8, local_size_y = 8) in; // Each thread filters 2x2 pixels.
+void main() {
+    // Upstream's 128 makes the filter reject flat surfaces, because their packed normals are dithered.
+    cortao_filterPass(gl_GlobalInvocationID.xy, CORTAOFilterPassParameters(packedResolution, 512.0, 32.0, 0u));
+}

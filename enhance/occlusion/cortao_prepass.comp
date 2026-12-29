@@ -1,0 +1,18 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "cortao_common.glsl"
+#include "CORTAOPrepass.h"
+
+float cortao_loadDepth(ivec2 p) { return texelFetch(cameraDepth, origin + 2 * p, 0).r; }
+vec3 cortao_loadNormal(ivec2 p) { return viewNormal(p); }
+void cortao_writePackedData(ivec2 p, int mip, uint value) {
+    data[mipOffset[mip] + uint(p.y * (resolution().x >> mip) + p.x)] = value;
+    // The next passes skip sky pixels, so initialize their visibility here.
+    if (mip == 0 && value == 0u) data[rawAt(p)] = data[filteredAt(p)] = floatBitsToUint(1.0);
+}
+layout(local_size_x = 8, local_size_y = 8) in;
+void main() {
+    // Reversed infinite depth: distance = near / depth.
+    cortao_prepass(gl_GlobalInvocationID.xy, CORTAOPrepassParameters(
+        packedResolution, 1.0 / rows[27].z, 0.0, seed, mipCount, 0u, 0u, 0u));
+}

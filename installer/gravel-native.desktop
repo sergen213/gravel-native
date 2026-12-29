@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Gravel Native Installer
+Comment=Install the native Vulkan renderer for Gravel on Linux
+Exec=gravel-native-installer
+Icon=gravel-native
+Terminal=false
+Categories=Game;
